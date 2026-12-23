@@ -45,7 +45,12 @@ func (h *AuthHandler) login(c *gin.Context) {
 
 func (h *AuthHandler) list(c *gin.Context) {
 	items, err := h.service.List(c.Request.Context())
-	writeResult(c, gin.H{"items": toAPIKeyResponses(items)}, err)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	plans, err := h.service.AvailablePlans(c.Request.Context(), items)
+	writeResult(c, gin.H{"items": toAPIKeyResponses(items), "plans": plans}, err)
 }
 
 func (h *AuthHandler) reveal(c *gin.Context) {
@@ -72,7 +77,7 @@ func writeKeySaveError(c *gin.Context, err error) {
 func (h *AuthHandler) create(c *gin.Context) {
 	var body CreateAPIKeyRequest
 	if err := c.ShouldBindJSON(&body); err != nil {
-		writeError(c, http.StatusBadRequest, errors.New("请选择有效的订阅等级和线路"))
+		writeError(c, http.StatusBadRequest, errors.New("请求参数格式不正确"))
 		return
 	}
 	// Read the list before writing so a later read error cannot strand a
@@ -87,7 +92,18 @@ func (h *AuthHandler) create(c *gin.Context) {
 		writeKeySaveError(c, err)
 		return
 	}
-	result := gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(append(items, item))}
+	allItems := append(items, item)
+	plans, err := h.service.AvailablePlans(c.Request.Context(), allItems)
+	if err != nil {
+		// Return the generated secret even if computing dynamic plan options fails.
+		result := gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(allItems)}
+		if generated != "" {
+			result["key"] = generated
+		}
+		c.JSON(http.StatusOK, result)
+		return
+	}
+	result := gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(allItems), "plans": plans}
 	if generated != "" {
 		result["key"] = generated
 	}
@@ -96,7 +112,11 @@ func (h *AuthHandler) create(c *gin.Context) {
 
 func (h *AuthHandler) update(c *gin.Context) {
 	var body UpdateAPIKeyRequest
-	if err := c.ShouldBindJSON(&body); err != nil || body.Name == nil && body.Enabled == nil && body.Key == nil && len(body.Plan) == 0 && len(body.Route) == 0 && body.Policy == nil {
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请求参数格式不正确"))
+		return
+	}
+	if body.Name == nil && body.Enabled == nil && body.Key == nil && body.Plan == nil && body.Route == nil && body.Policy == nil {
 		writeError(c, http.StatusBadRequest, errors.New("还没有检测到改动，请修改后再保存"))
 		return
 	}
@@ -110,7 +130,12 @@ func (h *AuthHandler) update(c *gin.Context) {
 		return
 	}
 	items, err := h.service.List(c.Request.Context())
-	writeResult(c, gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(items)}, err)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	plans, err := h.service.AvailablePlans(c.Request.Context(), items)
+	writeResult(c, gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(items), "plans": plans}, err)
 }
 
 func (h *AuthHandler) delete(c *gin.Context) {
@@ -119,11 +144,17 @@ func (h *AuthHandler) delete(c *gin.Context) {
 		writeError(c, http.StatusNotFound, errors.New("这条用户密钥不存在，可能已经被删除"))
 		return
 	}
-	items, listErr := h.service.List(c.Request.Context())
-	if err == nil {
-		err = listErr
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
 	}
-	writeResult(c, gin.H{"items": toAPIKeyResponses(items)}, err)
+	items, err := h.service.List(c.Request.Context())
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	plans, err := h.service.AvailablePlans(c.Request.Context(), items)
+	writeResult(c, gin.H{"items": toAPIKeyResponses(items), "plans": plans}, err)
 }
 
 func toAPIKeyResponse(item repository.APIKey) APIKeyResponse {
@@ -131,7 +162,7 @@ func toAPIKeyResponse(item repository.APIKey) APIKeyResponse {
 	if item.AllowedModels != "" {
 		models = strings.Split(item.AllowedModels, ",")
 	}
-	return APIKeyResponse{ID: item.ID, Name: item.Name, Role: item.Role, CanReveal: item.CanReveal(), Plan: strings.Split(item.Plan, ","), Route: strings.Split(item.Route, ","), Enabled: item.Enabled, CreatedAt: item.CreatedAt, LastUsedAt: item.LastUsedAt, Policy: service.KeyPolicy{AllowedModels: models, RateLimitRPM: item.RateLimitRPM, ExpiresAt: item.ExpiresAt}}
+	return APIKeyResponse{ID: item.ID, Name: item.Name, Role: item.Role, CanReveal: item.CanReveal(), Plan: service.SplitPlans(item.Plan), Route: service.SplitRoutes(item.Route), Enabled: item.Enabled, CreatedAt: item.CreatedAt, LastUsedAt: item.LastUsedAt, Policy: service.KeyPolicy{AllowedModels: models, RateLimitRPM: item.RateLimitRPM, ExpiresAt: item.ExpiresAt}}
 }
 
 func toAPIKeyResponses(items []repository.APIKey) []APIKeyResponse {
@@ -157,15 +188,15 @@ type APIKeyResponse struct {
 type CreateAPIKeyRequest struct {
 	Name   string             `json:"name"`
 	Key    string             `json:"key"`
-	Plan   []string           `json:"plan" binding:"required,min=1,dive,oneof=* free plus team pro"`
-	Route  []string           `json:"route" binding:"required,min=1,dive,oneof=web codex"`
+	Plan   []string           `json:"plan"`
+	Route  []string           `json:"route"`
 	Policy *service.KeyPolicy `json:"policy"`
 }
 type UpdateAPIKeyRequest struct {
 	Name    *string            `json:"name"`
 	Enabled *bool              `json:"enabled"`
 	Key     *string            `json:"key"`
-	Plan    []string           `json:"plan" binding:"omitempty,dive,oneof=* free plus team pro"`
-	Route   []string           `json:"route" binding:"omitempty,dive,oneof=web codex"`
+	Plan    []string           `json:"plan"`
+	Route   []string           `json:"route"`
 	Policy  *service.KeyPolicy `json:"policy"`
 }

@@ -76,7 +76,7 @@ func (s *CatalogService) List(ctx context.Context, refresh bool) ([]string, erro
 		union[s.config.ImageModelName] = true
 		union["gpt-image-2"] = true
 		union["gpt-image-2.5"] = true
-		if codex, err := s.accounts.repo.ImageAccountAvailable(ctx, []string{"codex"}, nil, nil); err != nil {
+		if codex, err := s.accounts.repo.HasAuthorizedImageAccount(ctx, repository.ImageSelectFilter{Routes: []string{"codex"}}); err != nil {
 			return nil, err
 		} else if codex {
 			union["codex-gpt-image-2"] = true

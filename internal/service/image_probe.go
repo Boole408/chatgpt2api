@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"image"
+	"strings"
 	"time"
 
+	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 	_ "golang.org/x/image/webp"
 )
 
-var ErrImageProbeUnavailable = errors.New("账号状态、额度或并发限制不允许当前检测")
+var ErrImageProbeUnavailable = errors.New("账号状态或并发限制不允许当前检测")
 var ErrImageProbeInvalidRoute = errors.New("这个账号不支持指定的检测线路")
 var ErrImageProbeFailed = errors.New("上游未返回可识别的图片")
 
@@ -39,15 +41,10 @@ func (s *AIService) ProbeImage(ctx context.Context, token, route string) (ImageP
 	if !acquired {
 		return ImageProbeResult{}, ErrImageProbeUnavailable
 	}
-	attempted, success := false, false
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if attempted {
-			s.accounts.ReleaseImageToken(cleanup, token, success)
-		} else {
-			s.accounts.repo.ReleaseImageAccountByID(cleanup, accountID)
-		}
+		_ = s.accounts.repo.ReleaseImageAccountByID(cleanup, accountID)
 	}()
 	token, err = s.accounts.RefreshToken(ctx, account.AccessToken, false)
 	if err != nil {
@@ -56,9 +53,27 @@ func (s *AIService) ProbeImage(ctx context.Context, token, route string) (ImageP
 	if account, err = s.accounts.Account(ctx, token); err != nil {
 		return ImageProbeResult{}, err
 	}
-	attempted = true
-	request := ImageRequest{Prompt: "Draw a simple red circle on a white background.", Count: 1, Size: "1024x1024", Quality: "auto"}
-	data, _, err := s.renderImage(ctx, account, request, route == "codex", nil, 0)
+	const prompt = "Draw a simple red circle on a white background."
+	var data []byte
+	if route == "codex" {
+		data, err = chatgpt.NewCodexAPI(account.AccessToken, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, nil, "1024x1024", "auto")
+	} else {
+		client := chatgpt.NewOpenAIBackendAPI(account.AccessToken, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+		message := map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": imagePrompt(prompt, "1024x1024", "auto")}}}
+		var text strings.Builder
+		var conversationID string
+		conversationID, err = client.StartConversation(ctx, []map[string]any{message}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
+			text.WriteString(value)
+			return nil
+		})
+		if err == nil {
+			var ids []string
+			ids, err = client.PollImages(ctx, conversationID)
+			if err == nil {
+				data, err = client.Download(ctx, conversationID, ids[0])
+			}
+		}
+	}
 	if err != nil {
 		return ImageProbeResult{}, ErrImageProbeFailed
 	}
@@ -66,6 +81,5 @@ func (s *AIService) ProbeImage(ctx context.Context, token, route string) (ImageP
 	if err != nil {
 		return ImageProbeResult{}, ErrImageProbeFailed
 	}
-	success = true
 	return ImageProbeResult{Route: route, Format: format, Width: cfg.Width, Height: cfg.Height}, nil
 }
